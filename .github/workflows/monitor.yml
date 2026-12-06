@@ -1,8 +1,11 @@
-# Monitor externo do Hub de Dados do Sienge (RDO). Repositório PÚBLICO só com este arquivo: Actions grátis.
+# Monitor externo do Hub de Dados do Sienge e da SRV02 (RDO). Repositório PÚBLICO só com este arquivo: Actions grátis.
 # GET no /saude público (sem dado de negócio: só estado do MCP e nível do monitor interno). Falha quando:
 #   - não há resposta ou o HTTP não é 200 (servidor, túnel ou MCP fora; ou monitor interno crítico/desatualizado);
 #   - o MCP diz estado != ok;
 #   - o monitor interno não está "ok" nem "aviso".
+# E no status mínimo da SRV02 (https://rdoia.app/saude-srv02.json, gravado a cada 5 min pelo monitor local, que avisa
+# por e-mail cada serviço que cai): falha sem resposta, com nível "critico" ou verificação com mais de 30 min (SRV02,
+# túnel ou monitor parado).
 # Workflow agendado que falha => o GitHub manda e-mail a quem alterou o cron por último.
 # Keepalive: em repositório público, agendamentos são desligados depois de 60 dias sem atividade; o job
 # `manter-ativo` faz um commit no dia 1 de cada mês para evitar isso.
@@ -28,7 +31,7 @@ jobs:
     steps:
       - name: GET /saude
         env:
-          URL: https://hub.rdotec.uk/saude
+          URL: https://hub.rdoia.app/saude
         run: |
           set -u
           rm -f corpo.json
@@ -46,6 +49,35 @@ jobs:
           fi
           if [ "$nivel" = "aviso" ]; then
             echo "::warning title=Hub Sienge com aviso::alertas=$alertas"
+          fi
+
+  srv02:
+    if: github.event.schedule != '41 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: GET saude-srv02.json
+        env:
+          URL: https://rdoia.app/saude-srv02.json
+        run: |
+          set -u
+          rm -f corpo.json
+          codigo=$(curl -sS -o corpo.json -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 15                    --retry-connrefused -A 'srv02-monitor-externo' -H 'Cache-Control: no-cache' "$URL?t=$(date +%s)") || true
+          codigo=${codigo:-000}
+          nivel=$(jq -r '.nivel // "ilegivel"' corpo.json 2>/dev/null || echo 'ilegivel')
+          verificado=$(jq -r '.verificado_em // ""' corpo.json 2>/dev/null || echo '')
+          falhas=$(jq -r '.falhas // "?"' corpo.json 2>/dev/null || echo '?')
+          idade=999999
+          if [ -n "$verificado" ]; then
+            idade=$(( $(date +%s) - $(TZ=America/Sao_Paulo date -d "$verificado" +%s) ))
+          fi
+          echo "HTTP $codigo | nivel=$nivel | falhas=$falhas | verificado_em $verificado (há ${idade}s)"
+          if [ "$codigo" != "200" ] || [ "$nivel" = "critico" ] || [ "$nivel" = "ilegivel" ] || [ "$idade" -gt 1800 ]; then
+            echo "::error title=SRV02 fora do normal::HTTP $codigo, nivel=$nivel, falhas=$falhas, verificado há ${idade}s"
+            exit 1
+          fi
+          if [ "$nivel" = "aviso" ]; then
+            echo "::warning title=SRV02 com aviso::falhas=$falhas"
           fi
 
   manter-ativo:
