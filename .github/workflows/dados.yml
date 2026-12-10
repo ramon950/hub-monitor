@@ -1,0 +1,65 @@
+# QUALIDADE DO DADO do Hub de Dados do Sienge (RDO): resumo, três vezes por dia, do monitor interno do hub.
+# O serviço pode estar perfeitamente no ar e este workflow falhar: aqui o assunto é coleta que falhou, conjunto
+# atrasado, backup velho, disco, CUB sem atualizar etc. Serviço fora do ar é do workflow "Hub FORA DO AR".
+# Desenho: ramon950/sienge-hub, docs/DISPONIBILIDADE.md; o que é cada alerta: docs/MONITORAMENTO.md.
+#
+# Falha (e-mail do GitHub) quando o monitor interno está:
+#   critico        alguma verificação crítica (os ids vêm em `alertas`; o detalhe está no servidor:
+#                  `python -m sienge_hub.operacao.monitor --sem-estado --indentar`)
+#   desatualizado  a tarefa HubSiengeMonitor parou (estado com mais de 45 min)
+#   ilegivel / ausente
+# `aviso` não falha: aparece como warning na execução.
+# Se o hub não responder (ou estiver degradado), este workflow NÃO falha (isso já é avisado pelo outro): só registra que não deu para ler.
+# Horários (Brasília): 09:37 (depois da coleta das 05:12, do prazo de cobertura das 08:30 e do CUB das 08:13),
+# 13:37 e 17:37. Um crítico que ninguém resolve gera até 3 e-mails por dia, e não um a cada 15 min.
+name: 'Hub: dado em alerta'
+
+on:
+  schedule:
+    - cron: '37 12,16,20 * * *'   # 09:37, 13:37 e 17:37 em Brasília (UTC-3)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dados-hub
+  cancel-in-progress: false
+
+jobs:
+  dados:
+    name: Monitor interno do hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: GET /saude (campo monitor)
+        env:
+          URL: https://hub.rdoia.app/saude
+        run: |
+          set -u
+          rm -f corpo.json
+          codigo=$(curl -sS -o corpo.json -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 15 \
+                   --retry-connrefused -A 'sienge-hub-monitor-dados' -H 'Cache-Control: no-cache' "$URL") || true
+          codigo=${codigo:-000}
+          estado=$(jq -r '.estado // "?"' corpo.json 2>/dev/null || echo '?')
+          if [ "$estado" != "ok" ]; then
+            echo "::warning title=Sem leitura::HTTP $codigo, estado=$estado: o hub não respondeu ou está degradado; a disponibilidade é do workflow 'Hub FORA DO AR'"
+            exit 0
+          fi
+          nivel=$(jq -r '.monitor.nivel // "ausente"' corpo.json 2>/dev/null || echo 'ilegivel')
+          verificado=$(jq -r '.monitor.verificado_em // "-"' corpo.json 2>/dev/null || echo '-')
+          alertas=$(jq -r '(.monitor.alertas // []) | join(", ")' corpo.json 2>/dev/null || echo '')
+          {
+            echo "### Monitor interno do hub: $nivel"
+            echo ""
+            echo "- verificado em (Brasília): $verificado"
+            echo "- verificações em alerta: ${alertas:-nenhuma}"
+            echo "- detalhe no servidor: \`python -m sienge_hub.operacao.monitor --sem-estado --indentar\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "HTTP $codigo | monitor=$nivel (verificado_em $verificado) | alertas=${alertas:-nenhum}"
+          case "$nivel" in
+            ok) ;;
+            aviso) echo "::warning title=Dado do hub com aviso::alertas=$alertas";;
+            critico) echo "::error title=Dado do hub em alerta::monitor crítico: $alertas"; exit 1;;
+            desatualizado) echo "::error title=Monitor do hub parado::estado de $verificado (tarefa HubSiengeMonitor)"; exit 1;;
+            *) echo "::error title=Monitor do hub $nivel::não foi possível ler o estado do monitor interno"; exit 1;;
+          esac
