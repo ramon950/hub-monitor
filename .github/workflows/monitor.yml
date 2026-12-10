@@ -14,9 +14,7 @@
 #   Falha sem resposta, com nível "critico" (algum serviço parado) ou verificação com mais de 30 min (SRV02, túnel
 #   ou monitor local parado).
 # Workflow agendado que falha => o GitHub manda e-mail a quem alterou o cron por último.
-# ATENÇÃO: o agendador do GitHub NÃO garante o intervalo (medido de 19/10 a 10/12/2026: 196 execuções em 52 dias,
-# contra 96 por dia agendadas). Este workflow é a RESERVA; a detecção em minutos é de um verificador de uptime
-# externo (docs/DISPONIBILIDADE.md, item 3).
+# ATENÇÃO: o agendador do GitHub não garante o intervalo entre execuções (docs/DISPONIBILIDADE.md do hub).
 # Keepalive: em repositório público, agendamentos são desligados depois de 60 dias sem atividade; o job
 # `manter-ativo` faz um commit no dia 1 de cada mês para evitar isso.
 name: Hub FORA DO AR
