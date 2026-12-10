@@ -1,15 +1,25 @@
-# Monitor externo do Hub de Dados do Sienge e da SRV02 (RDO). Repositório PÚBLICO só com este arquivo: Actions grátis.
-# GET no /saude público (sem dado de negócio: só estado do MCP e nível do monitor interno). Falha quando:
-#   - não há resposta ou o HTTP não é 200 (servidor, túnel ou MCP fora; ou monitor interno crítico/desatualizado);
-#   - o MCP diz estado != ok;
-#   - o monitor interno não está "ok" nem "aviso".
-# E no status mínimo da SRV02 (https://rdoia.app/saude-srv02.json, gravado a cada 5 min pelo monitor local, que avisa
-# por e-mail cada serviço que cai): falha sem resposta, com nível "critico" ou verificação com mais de 30 min (SRV02,
-# túnel ou monitor parado).
+# DISPONIBILIDADE do Hub de Dados do Sienge e da SRV02 (RDO). Repositório PÚBLICO só com workflows: Actions grátis.
+# O nome do workflow vai no assunto do e-mail do GitHub: este só falha quando um SERVIÇO está fora.
+# A qualidade do dado (coleta que falhou, backup atrasado etc.) é do workflow "Hub: dado em alerta" (dados.yml).
+# Desenho e histórico: ramon950/sienge-hub, docs/DISPONIBILIDADE.md.
+#
+# Job `hub`: GET no /saude público (sem dado de negócio). Falha quando:
+#   - não há resposta, ou a resposta não é o JSON do hub (ex.: 302 para a tela do Cloudflare Access, 502 do túnel);
+#   - o MCP diz estado != ok (banco do hub fora).
+#   NÃO falha pelo nível do monitor interno (isso é dado, não disponibilidade).
+#   Transição: a versão antiga do hub devolve 503 com estado=ok quando o monitor está crítico; aqui isso conta como
+#   serviço NO AR. Depois que a versão nova estiver no servidor (o /saude traz `dados_em_alerta`), o 503 volta a
+#   significar só "MCP degradado" e este trecho pode exigir HTTP 200.
+# Job `srv02`: status mínimo da SRV02 (https://rdoia.app/saude-srv02.json, gravado a cada 5 min pelo monitor local).
+#   Falha sem resposta, com nível "critico" (algum serviço parado) ou verificação com mais de 30 min (SRV02, túnel
+#   ou monitor local parado).
 # Workflow agendado que falha => o GitHub manda e-mail a quem alterou o cron por último.
+# ATENÇÃO: o agendador do GitHub NÃO garante o intervalo (medido de 19/10 a 10/12/2026: 196 execuções em 52 dias,
+# contra 96 por dia agendadas). Este workflow é a RESERVA; a detecção em minutos é de um verificador de uptime
+# externo (docs/DISPONIBILIDADE.md, item 3).
 # Keepalive: em repositório público, agendamentos são desligados depois de 60 dias sem atividade; o job
 # `manter-ativo` faz um commit no dia 1 de cada mês para evitar isso.
-name: Monitor do hub
+name: Hub FORA DO AR
 
 on:
   schedule:
@@ -24,7 +34,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  saude:
+  hub:
+    name: Hub (MCP e banco)
     if: github.event.schedule != '41 9 1 * *'
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -39,19 +50,30 @@ jobs:
                    --retry-connrefused -A 'sienge-hub-monitor-externo' -H 'Cache-Control: no-cache' "$URL") || true
           codigo=${codigo:-000}
           estado=$(jq -r '.estado // "?"' corpo.json 2>/dev/null || echo '?')
+          banco=$(jq -r '.banco // "?"' corpo.json 2>/dev/null || echo '?')
           nivel=$(jq -r '.monitor.nivel // "ausente"' corpo.json 2>/dev/null || echo 'ilegivel')
-          verificado=$(jq -r '.monitor.verificado_em // "-"' corpo.json 2>/dev/null || echo '-')
-          alertas=$(jq -c '.monitor.alertas // []' corpo.json 2>/dev/null || echo '[]')
-          echo "HTTP $codigo | MCP estado=$estado | monitor=$nivel (verificado_em $verificado) | alertas=$alertas"
-          if [ "$codigo" != "200" ] || [ "$estado" != "ok" ] || { [ "$nivel" != "ok" ] && [ "$nivel" != "aviso" ]; }; then
-            echo "::error title=Hub Sienge fora do normal::HTTP $codigo, estado=$estado, monitor=$nivel, alertas=$alertas"
+          echo "HTTP $codigo | MCP estado=$estado banco=$banco | monitor=$nivel (informativo: ver o workflow de dados)"
+          if [ "$estado" = "?" ]; then
+            case "$codigo" in
+              000) motivo='sem resposta (servidor, túnel ou DNS)';;
+              30?) motivo='redirecionado (o /saude ficou atrás de login do Cloudflare Access?)';;
+              502|504|52?|530) motivo='túnel sem origem (MCP ou cloudflared parado, ou servidor reiniciando)';;
+              *) motivo='resposta não é o JSON do hub';;
+            esac
+            echo "::error title=Hub FORA DO AR::HTTP $codigo: $motivo"
             exit 1
           fi
-          if [ "$nivel" = "aviso" ]; then
-            echo "::warning title=Hub Sienge com aviso::alertas=$alertas"
+          if [ "$estado" != "ok" ]; then
+            echo "::error title=Hub degradado::HTTP $codigo, estado=$estado, banco=$banco (MCP no ar, banco do hub fora)"
+            exit 1
+          fi
+          if [ "$codigo" != "200" ] && [ "$codigo" != "503" ]; then
+            echo "::error title=Hub com resposta inesperada::HTTP $codigo com estado=ok"
+            exit 1
           fi
 
   srv02:
+    name: SRV02 (serviços)
     if: github.event.schedule != '41 9 1 * *'
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -62,7 +84,8 @@ jobs:
         run: |
           set -u
           rm -f corpo.json
-          codigo=$(curl -sS -o corpo.json -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 15                    --retry-connrefused -A 'srv02-monitor-externo' -H 'Cache-Control: no-cache' "$URL?t=$(date +%s)") || true
+          codigo=$(curl -sS -o corpo.json -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 15 \
+                   --retry-connrefused -A 'srv02-monitor-externo' -H 'Cache-Control: no-cache' "$URL?t=$(date +%s)") || true
           codigo=${codigo:-000}
           nivel=$(jq -r '.nivel // "ilegivel"' corpo.json 2>/dev/null || echo 'ilegivel')
           verificado=$(jq -r '.verificado_em // ""' corpo.json 2>/dev/null || echo '')
